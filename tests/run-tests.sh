@@ -246,6 +246,39 @@ run 2 MOCK_CFG=len123 "$BIN" --set-debounce-time 8; has "not supported by this m
 run 1 MOCK_FAIL=cfgset "$BIN" --set-dpi 800;       has "write configuration"; hasnt "Configuration written"
 run 1 MOCK_FAIL=shortwrite "$BIN" --set-dpi 800;   has "only 131 of 520 bytes"; hasnt "Configuration written"
 
+# --- the mouse needs time to store a write ----------------------------------
+
+run 0 MOCK_CFG=slow "$BIN" --verbose --set-dpi 800
+wrote "11:34>11 12:f0>fe 13:03>07"; has "read back correctly after"; has "written and verified"
+run 1 MOCK_FAIL=dropwrite "$BIN" --set-dpi 800
+has "does not report the configuration that was written"; has " 11: 11, 34"; hasnt "written and verified"
+run 1 MOCK_CFG=unstable "$BIN" --set-dpi 800;      has "keeps changing"; no_write
+run 1 MOCK_CFG=unstable "$BIN" --info;             has "keeps changing"
+
+# --- backup and restore -----------------------------------------------------
+
+TMP=$(mktemp -d)
+run 0 "$BIN" --backup "$TMP/orig.bin";             has "Configuration (131 bytes) saved"; no_write
+TESTS=$((TESTS + 1)); CUR="--backup writes the whole block"
+[ "$(wc -c < "$TMP/orig.bin")" -eq 131 ] || fail "backup is not 131 bytes"
+run 1 "$BIN" --backup "$TMP/orig.bin";             has "File exists"
+run 0 "$BIN" --restore "$TMP/orig.bin";            has "nothing written"; no_write
+
+cp "$TMP/orig.bin" "$TMP/changed.bin"
+printf '\002' | dd of="$TMP/changed.bin" bs=1 seek=53 conv=notrunc 2>/dev/null
+run 0 "$BIN" --restore "$TMP/changed.bin";         wrote "53:00>02"; has "written and verified"
+run 0 "$BIN" --dry-run --restore "$TMP/changed.bin"; has "offset  53: 00 -> 02"; no_write
+run 2 MOCK_CFG=pmw3389 "$BIN" --restore "$TMP/orig.bin"; has "made for another sensor"; no_write
+run 2 MOCK_CFG=len123 "$BIN" --restore "$TMP/orig.bin";  has "holds 131 bytes"; no_write
+head -c 100 "$TMP/orig.bin" > "$TMP/short.bin"
+run 2 "$BIN" --restore "$TMP/short.bin";           has "holds 100 bytes"; no_write
+printf 'x%.0s' $(seq 131) > "$TMP/junk.bin"
+run 2 "$BIN" --restore "$TMP/junk.bin";            has "not a gloriousctl backup"; no_write
+run 2 "$BIN" --restore "$TMP/missing.bin";         no_write
+run 2 "$BIN" --restore "$TMP/orig.bin" --set-dpi 800; has "cannot be combined"; untouched
+run 2 "$BIN" --backup "$TMP/x.bin" --info;         untouched
+rm -rf "$TMP"
+
 # --- listen -----------------------------------------------------------------
 
 # The mock sends a key press, a media key and one DPI change, then unplugs.

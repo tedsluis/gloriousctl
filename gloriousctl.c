@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 
@@ -51,6 +52,19 @@
 #define NUM_DPIS 6       /* slots exposed by the vendor software */
 #define NUM_DPI_SLOTS 8  /* slots present in the configuration block */
 #define MAX_EFFECT_COLORS 7
+
+/* The mouse needs time to store a configuration. Until it is done, reading
+ * the configuration returns the old effect and zeros for the second half of
+ * the block, and a further write is ignored. Seen on a Model O (V103): writing
+ * such a half-read block back wiped the effect settings. So every read is
+ * repeated until two reads agree, and every write is read back until the
+ * mouse reports the new values.
+ */
+#define STABLE_READ_GAP_MS 50
+#define STABLE_READ_ATTEMPTS 20
+#define COMMIT_POLL_MS 50
+#define COMMIT_TIMEOUT_MS 3000
+#define COMMIT_SETTLE_MS 100
 
 #define DEBOUNCE_MIN 4
 #define DEBOUNCE_MAX 16
@@ -270,6 +284,8 @@ struct request {
     int info, listen, list, help, version;
     int verbose, dry_run, force;
     const char *device;
+    const char *backup;  /* file to save the configuration block to */
+    const char *restore; /* file to load the configuration block from */
 
     int have_dpi;
     int dpi_count;
@@ -427,6 +443,8 @@ enum {
     OPT_SET_SPEED,
     OPT_SET_DEBOUNCE,
     OPT_SET_RATE,
+    OPT_BACKUP,
+    OPT_RESTORE,
 };
 
 static const struct option long_options[] = {
@@ -448,6 +466,8 @@ static const struct option long_options[] = {
     { "set-speed", required_argument, 0, OPT_SET_SPEED },
     { "set-debounce-time", required_argument, 0, OPT_SET_DEBOUNCE },
     { "set-polling-rate", required_argument, 0, OPT_SET_RATE },
+    { "backup", required_argument, 0, OPT_BACKUP },
+    { "restore", required_argument, 0, OPT_RESTORE },
     { 0, 0, 0, 0 },
 };
 
@@ -459,7 +479,7 @@ static int wants_config_change(const struct request *req)
 
 static int wants_set(const struct request *req)
 {
-    return wants_config_change(req) || req->have_debounce;
+    return wants_config_change(req) || req->have_debounce || req->restore;
 }
 
 /* Returns 0 when the setting was not given before, -1 otherwise. */
@@ -502,6 +522,20 @@ static int parse_args(int argc, char *argv[], struct request *req)
                 return -1;
             }
             req->device = optarg;
+            break;
+        case OPT_BACKUP:
+            if(req->backup) {
+                fprintf(stderr, "--backup was given more than once\n");
+                return -1;
+            }
+            req->backup = optarg;
+            break;
+        case OPT_RESTORE:
+            if(req->restore) {
+                fprintf(stderr, "--restore was given more than once\n");
+                return -1;
+            }
+            req->restore = optarg;
             break;
         case OPT_SET_DPI:
             if(once(&req->have_dpi, "--set-dpi") || parse_dpi_list("--set-dpi", optarg, req)) {
@@ -586,18 +620,23 @@ static int parse_args(int argc, char *argv[], struct request *req)
         return 0;
     }
 
-    int modes = req->info + req->listen + req->list + (wants_set(req) ? 1 : 0);
+    int modes = req->info + req->listen + req->list + (req->backup ? 1 : 0) +
+                (wants_set(req) ? 1 : 0);
     if(modes == 0) {
         fprintf(stderr, "Nothing to do. See --help.\n");
         return -1;
     }
     if(modes > 1) {
-        fprintf(stderr, "--info, --listen, --list-devices and the --set options "
+        fprintf(stderr, "--info, --listen, --list-devices, --backup and the --set options "
                         "cannot be combined\n");
         return -1;
     }
+    if(req->restore && (wants_config_change(req) || req->have_debounce)) {
+        fprintf(stderr, "--restore cannot be combined with the --set options\n");
+        return -1;
+    }
     if((req->dry_run || req->force) && !wants_set(req)) {
-        fprintf(stderr, "--dry-run and --force only apply to the --set options\n");
+        fprintf(stderr, "--dry-run and --force only apply to --restore and the --set options\n");
         return -1;
     }
     return 0;
@@ -619,6 +658,11 @@ static void print_help(FILE *out)
             "\tShow DPI changes made with the button on the mouse.\n"
             " gloriousctl [--dry-run] --set-... [--set-...]\n"
             "\tChange settings. They are stored in the mouse.\n"
+            " gloriousctl --backup FILE\n"
+            "\tSave the raw configuration of the mouse to a new file.\n"
+            " gloriousctl [--dry-run] --restore FILE\n"
+            "\tWrite a configuration saved with --backup back to the mouse.\n"
+            "\tThe debounce time is not part of it.\n"
             " gloriousctl --help | --version\n"
             "\n"
             "Settings:\n"
@@ -808,6 +852,12 @@ static void print_candidates(FILE *out, const struct candidate *cands, int count
 /* HID transactions                                                     */
 /* ------------------------------------------------------------------ */
 
+static void sleep_ms(long ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
 /* Send a six byte command. Returns 0 or -1. */
 static int send_command(hid_device *dev, uint8_t command, uint8_t argument, const char *what)
 {
@@ -870,37 +920,79 @@ static int read_debounce_time(hid_device *dev)
     return reply[2] * 2;
 }
 
-/* Read the configuration block into `cfg` (CONFIG_REPORT_SIZE bytes).
+/* Read the configuration block once into `cfg` (CONFIG_REPORT_SIZE bytes).
  * Only a block of a known length that carries the expected report ID and
- * command echo is accepted. Returns the block length or -1.
+ * command echo is accepted. With `quiet` no messages are printed.
+ * Returns the block length or -1.
  */
-static int read_config(hid_device *dev, uint8_t *cfg)
+static int read_config_once(hid_device *dev, uint8_t *cfg, int quiet)
 {
-    int res = 0;
+    uint8_t cmd[CMD_SIZE] = { REPORT_ID_CMD, CMD_CONFIG };
+    int res = hid_send_feature_report(dev, cmd, sizeof(cmd));
 
-    if(send_command(dev, CMD_CONFIG, 0, "request configuration")) {
+    if(res != (int)sizeof(cmd)) {
+        if(!quiet) {
+            print_hid_error(dev, "request configuration");
+        }
         return -1;
     }
     memset(cfg, 0, CONFIG_REPORT_SIZE);
     cfg[OFF_REPORT_ID] = REPORT_ID_CONFIG;
     res = hid_get_feature_report(dev, cfg, CONFIG_REPORT_SIZE);
     if(res < 0) {
-        print_hid_error(dev, "read configuration");
+        if(!quiet) {
+            print_hid_error(dev, "read configuration");
+        }
         return -1;
     }
     if(res < CONFIG_SIZE_MIN || res > CONFIG_SIZE_MAX) {
-        fprintf(stderr, "Unexpected configuration length %d (expected %d-%d). "
-                        "This mouse is not supported.\n",
-                res, CONFIG_SIZE_MIN, CONFIG_SIZE_MAX);
+        if(!quiet) {
+            fprintf(stderr, "Unexpected configuration length %d (expected %d-%d). "
+                            "This mouse is not supported.\n",
+                    res, CONFIG_SIZE_MIN, CONFIG_SIZE_MAX);
+        }
         return -1;
     }
     if(cfg[OFF_REPORT_ID] != REPORT_ID_CONFIG || cfg[OFF_COMMAND] != CMD_CONFIG) {
-        fprintf(stderr, "Unexpected configuration header %02x %02x (expected %02x %02x). "
-                        "This mouse is not supported.\n",
-                cfg[OFF_REPORT_ID], cfg[OFF_COMMAND], REPORT_ID_CONFIG, CMD_CONFIG);
+        if(!quiet) {
+            fprintf(stderr, "Unexpected configuration header %02x %02x (expected %02x %02x). "
+                            "This mouse is not supported.\n",
+                    cfg[OFF_REPORT_ID], cfg[OFF_COMMAND], REPORT_ID_CONFIG, CMD_CONFIG);
+        }
         return -1;
     }
     return res;
+}
+
+/* Read the configuration block until two consecutive reads agree, so a block
+ * the mouse is still busy storing is never used as the basis for a change.
+ * Returns the block length or -1.
+ */
+static int read_config(hid_device *dev, uint8_t *cfg)
+{
+    uint8_t again[CONFIG_REPORT_SIZE];
+    int len = read_config_once(dev, cfg, 0);
+
+    if(len < 0) {
+        return -1;
+    }
+    for(int attempt = 0; attempt < STABLE_READ_ATTEMPTS; attempt++) {
+        int len2 = 0;
+
+        sleep_ms(STABLE_READ_GAP_MS);
+        len2 = read_config_once(dev, again, 0);
+        if(len2 < 0) {
+            return -1;
+        }
+        if(len2 == len && !memcmp(cfg, again, CONFIG_REPORT_SIZE)) {
+            return len;
+        }
+        memcpy(cfg, again, CONFIG_REPORT_SIZE);
+        len = len2;
+    }
+    fprintf(stderr, "The configuration keeps changing while it is read; the mouse may still be "
+                    "storing an earlier change. Nothing was written. Try again in a moment.\n");
+    return -1;
 }
 
 /* Write the configuration block. Returns 0 or -1. */
@@ -924,6 +1016,40 @@ static int write_config(hid_device *dev, uint8_t *cfg, int len)
         return -1;
     }
     return 0;
+}
+
+/* Wait until the mouse reports the configuration that was just written.
+ * Returns 0 when it does, -1 when it still differs after the timeout.
+ */
+static int verify_config(hid_device *dev, const uint8_t *written, int len, int verbose)
+{
+    uint8_t now[CONFIG_REPORT_SIZE];
+    int now_len = -1;
+
+    for(int waited = COMMIT_POLL_MS; waited <= COMMIT_TIMEOUT_MS; waited += COMMIT_POLL_MS) {
+        sleep_ms(COMMIT_POLL_MS);
+        now_len = read_config_once(dev, now, 1);
+        if(now_len == len && !memcmp(now + 4, written + 4, (size_t)len - 4)) {
+            if(verbose) {
+                fprintf(stderr, "Configuration read back correctly after %d ms\n", waited);
+            }
+            /* Leave the mouse alone for a moment before the next command. */
+            sleep_ms(COMMIT_SETTLE_MS);
+            return 0;
+        }
+    }
+
+    fprintf(stderr, "The mouse does not report the configuration that was written.\n");
+    if(now_len == len) {
+        fprintf(stderr, "Differences (offset: written, read back):\n");
+        for(int i = 4; i < len; i++) {
+            if(now[i] != written[i]) {
+                fprintf(stderr, "  %3d: %02x, %02x\n", i, written[i], now[i]);
+            }
+        }
+    }
+    fprintf(stderr, "Check the result with --info before changing anything else.\n");
+    return -1;
 }
 
 /* Battery status of wireless variants.
@@ -1306,6 +1432,61 @@ static int diff_config(const uint8_t *before, const uint8_t *after, int len, int
 }
 
 /* ------------------------------------------------------------------ */
+/* Backup and restore                                                   */
+/* ------------------------------------------------------------------ */
+
+/* Save the configuration block to a new file. Returns 0 or -1. */
+static int save_backup(const char *path, const uint8_t *cfg, int len)
+{
+    /* "x": never overwrite an existing backup. */
+    FILE *f = fopen(path, "wbx");
+
+    if(!f) {
+        perror(path);
+        return -1;
+    }
+    if(fwrite(cfg, 1, (size_t)len, f) != (size_t)len || fclose(f)) {
+        perror(path);
+        return -1;
+    }
+    return 0;
+}
+
+/* Replace the settings in `cfg` by those of a backup file made for the same
+ * kind of mouse. Returns 0 or -1.
+ */
+static int load_backup(const char *path, uint8_t *cfg, int len)
+{
+    uint8_t saved[CONFIG_SIZE_MAX + 1];
+    FILE *f = fopen(path, "rb");
+    size_t got = 0;
+
+    if(!f) {
+        perror(path);
+        return -1;
+    }
+    got = fread(saved, 1, sizeof(saved), f);
+    fclose(f);
+
+    if(got != (size_t)len) {
+        fprintf(stderr, "%s: holds %zu bytes, but this mouse has a configuration of %d bytes\n",
+                path, got, len);
+        return -1;
+    }
+    if(saved[OFF_REPORT_ID] != REPORT_ID_CONFIG || saved[OFF_COMMAND] != CMD_CONFIG) {
+        fprintf(stderr, "%s: not a gloriousctl backup\n", path);
+        return -1;
+    }
+    if(saved[OFF_SENSOR] != cfg[OFF_SENSOR]) {
+        fprintf(stderr, "%s: made for another sensor (0x%02x, this mouse has 0x%02x)\n", path,
+                saved[OFF_SENSOR], cfg[OFF_SENSOR]);
+        return -1;
+    }
+    memcpy(cfg + 4, saved + 4, (size_t)len - 4);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Modes                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -1368,7 +1549,11 @@ static int run_set(hid_device *dev, uint8_t *cfg, int len, const struct known_de
     }
 
     memcpy(original, cfg, CONFIG_REPORT_SIZE);
-    if(apply_request(cfg, len, order, req)) {
+    if(req->restore) {
+        if(load_backup(req->restore, cfg, len)) {
+            return EXIT_USAGE;
+        }
+    } else if(apply_request(cfg, len, order, req)) {
         return EXIT_USAGE;
     }
     changed = diff_config(original, cfg, len, req->dry_run || req->verbose);
@@ -1393,11 +1578,11 @@ static int run_set(hid_device *dev, uint8_t *cfg, int len, const struct known_de
     }
 
     if(changed) {
-        if(write_config(dev, cfg, len)) {
+        if(write_config(dev, cfg, len) || verify_config(dev, cfg, len, req->verbose)) {
             return EXIT_DEVICE;
         }
-        printf("Configuration written (%d byte(s) changed).\n", changed);
-    } else if(wants_config_change(req)) {
+        printf("Configuration written and verified (%d byte(s) changed).\n", changed);
+    } else if(wants_config_change(req) || req->restore) {
         printf("Configuration already has the requested values; nothing written.\n");
     }
 
@@ -1412,6 +1597,7 @@ static int run_set(hid_device *dev, uint8_t *cfg, int len, const struct known_de
                 }
                 return EXIT_DEVICE;
             }
+            sleep_ms(COMMIT_SETTLE_MS);
             printf("Debounce time changed from %d ms to %u ms.\n", old_debounce, req->debounce);
         }
     }
@@ -1535,6 +1721,12 @@ int main(int argc, char *argv[])
         if(known && known->has_battery) {
             print_battery(dev);
         }
+        rc = EXIT_OK;
+    } else if(req.backup) {
+        if(save_backup(req.backup, cfg, len)) {
+            goto out;
+        }
+        printf("Configuration (%d bytes) saved to %s\n", len, req.backup);
         rc = EXIT_OK;
     } else if(req.listen) {
         rc = run_listen(dev, cfg[OFF_SENSOR], req.verbose);

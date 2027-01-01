@@ -7,8 +7,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 A rework for safety and correctness, based on a technical audit of the code.
 Everything below is covered by `make check` against a simulated mouse. On a
-wired Model O (`258a:0036`, V103) reading and `--select-dpi` were verified on
-hardware; the other setters were not yet re-tested on a real mouse.
+wired Model O (`258a:0036`, V103) all settings were also verified on
+hardware with `tests/hardware-test.sh`.
 
 ### Added
 
@@ -18,6 +18,12 @@ hardware; the other setters were not yet re-tested on a real mouse.
   and the brightness, speed and colors of the active RGB effect.
 - `--dry-run` prints the configuration bytes that would change without
   writing anything.
+- `--backup FILE` and `--restore FILE` save and write back the raw
+  configuration block.
+- Every configuration write is read back until the mouse reports the new
+  values, and the configuration is read until two reads agree. A Model O
+  (V103) returns an incomplete block and ignores writes while it is storing a
+  change; writing such a block back wiped the effect settings during testing.
 - `--list-devices` and `--device PATH` to choose between several mice.
 - `--verbose` for diagnostics and the hex dump of the configuration.
 - `--version`.

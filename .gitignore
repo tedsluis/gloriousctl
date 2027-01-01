@@ -5,3 +5,5 @@ tests/gloriousctl-mock
 *.gcov
 AUDIT.md
 PLAN.md
+*.bin
+hardware-test.log

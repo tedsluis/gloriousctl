@@ -26,7 +26,7 @@ version, because the same USB ID is used by unrelated products.
 
 | Mouse | USB ID | Firmware | Status |
 | --- | --- | --- | --- |
-| Glorious Model O / O- (wired) | `258a:0036` | `V103` | Reading and a DPI selection write verified on hardware. Other settings are covered by tests against a recorded configuration. |
+| Glorious Model O / O- (wired) | `258a:0036` | `V103` | Verified on hardware: reading, DPI steps and selection, DPI colors, polling rate, debounce, all effects with their colors, brightness and speed, backup and restore. |
 | Glorious Model D (wired) | `258a:0033` | `V102` | Same layout according to libratbag; not tested on hardware with this version. |
 | Glorious Model O, old firmware | `258a:0027` | `V102` | As above. |
 | Dream Machines DM5 Blink | `258a:0027` | `3106` | As above. |
@@ -84,7 +84,12 @@ gloriousctl --info                    show the configuration, change nothing
 gloriousctl --list-devices            list connected supported mice
 gloriousctl --listen                  show DPI changes made on the mouse
 gloriousctl [--dry-run] --set-...     change settings
+gloriousctl --backup FILE             save the raw configuration to a new file
+gloriousctl [--dry-run] --restore FILE   write a saved configuration back
 ```
+
+Make a backup before you start experimenting: `gloriousctl --backup my-mouse.bin`.
+It holds everything except the debounce time.
 
 | Setting | Values |
 | --- | --- |
@@ -106,7 +111,9 @@ Other options: `--device PATH` (required when several mice are connected),
 `--dry-run`, `--force`, `--verbose`, `--version`, `--help`.
 
 Every value is validated before anything is sent to the mouse. Nothing is
-written when the mouse already has the requested values. The exit status is 0
+written when the mouse already has the requested values. After a write the
+tool waits until the mouse reports the new configuration, which takes a
+moment because the mouse stores it in flash. The exit status is 0
 on success, 1 for a device or I/O error and 2 for invalid usage.
 
 ### Examples
@@ -149,6 +156,10 @@ Debounce time:      10 ms
 - This is not the vendor software. It modifies the persistent configuration of
   the controller in your mouse; there is a chance that this could leave the
   mouse in a bad state.
+- The mouse needs time to store a change. While it is busy it returns an
+  incomplete configuration and ignores further writes. gloriousctl therefore
+  reads until two reads agree and verifies every write. Other tools that write
+  to the mouse at the same time can still interfere.
 - `--set-dpi` switches a mouse that uses independent X/Y DPI back to one value
   per setting.
 - The DPI indicator colors are written as RGB, the effect colors in the order
@@ -163,6 +174,10 @@ Debounce time:      10 ms
 with a configuration recorded from a wired Model O (V103), and runs
 `tests/run-tests.sh`. The tests assert on the exact bytes that would be
 written. They need no hardware and no privileges.
+
+`tests/hardware-test.sh` is an interactive test for a real wired Model O. It
+writes to the mouse, asks (in Dutch) what you see, and restores a backup at
+the end.
 
 See [CHANGELOG.md](CHANGELOG.md) for changes. `lsusb.txt` holds the USB and HID
 descriptors of a Model D for reference.

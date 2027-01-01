@@ -7,9 +7,11 @@
  *               does for a path with several usage collections.
  *   MOCK_FW     firmware string (default "V103")
  *   MOCK_CFG    default | short | badheader | xy | len123 | pmw3389 |
- *               badsensor | noled | rave | breathing7 | unknownfx
+ *               badsensor | noled | rave | breathing7 | unknownfx |
+ *               slow (after a write the next reads return a half-stored
+ *               block, like the real mouse) | unstable (every read differs)
  *   MOCK_FAIL   open | cfgget | cfgset | shortwrite | debounceget |
- *               debounceset | fwlen
+ *               debounceset | fwlen | dropwrite (write accepted, not stored)
  *
  * Every feature report sent by the program is logged to stderr with a
  * "MOCK" prefix so tests can assert on what would have reached the mouse.
@@ -38,6 +40,9 @@ static int config_len = 131;
 static unsigned char last_cmd[6];
 static unsigned char debounce_raw = 5; /* 10 ms */
 static int listen_step = 0;
+static unsigned char pending[520]; /* written, not yet visible when reading */
+static int pending_reads = 0;
+static unsigned char read_counter = 0;
 
 static const char *env(const char *name, const char *fallback)
 {
@@ -188,6 +193,20 @@ int hid_send_feature_report(hid_device *dev, const unsigned char *data, size_t l
     if(is("MOCK_FAIL", "shortwrite")) {
         return 131;
     }
+    if(pending_reads > 0) {
+        /* Like the real mouse: a write while storing is silently ignored. */
+        fprintf(stderr, "MOCK CFGSET IGNORED (busy)\n");
+        return (int)length;
+    }
+    if(!is("MOCK_FAIL", "dropwrite")) {
+        memcpy(pending, config, sizeof(pending));
+        memcpy(pending + 4, data + 4, (size_t)config_len - 4);
+        if(is("MOCK_CFG", "slow")) {
+            pending_reads = 3;
+        } else {
+            memcpy(config, pending, sizeof(config));
+        }
+    }
     return (int)length;
 }
 
@@ -200,6 +219,16 @@ int hid_get_feature_report(hid_device *dev, unsigned char *data, size_t length)
             return -1;
         }
         memcpy(data, config, length < sizeof(config) ? length : sizeof(config));
+        if(pending_reads > 0) {
+            /* Still storing: old first part, zeros from offset 70. */
+            memset(data + 70, 0, length - 70);
+            if(--pending_reads == 0) {
+                memcpy(config, pending, sizeof(config));
+            }
+        }
+        if(is("MOCK_CFG", "unstable")) {
+            data[8] = read_counter++;
+        }
         return config_len;
     }
 
