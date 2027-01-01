@@ -1,0 +1,9 @@
+gloriousctl
+tests/gloriousctl-mock
+*.gcda
+*.gcno
+*.gcov
+AUDIT.md
+PLAN.md
+*.bin
+hardware-test.log
